@@ -1,0 +1,554 @@
+--[[
+    parkour_hunters.lua — helper hub for PARKOUR HUNTERS (Roblox parkour tag)
+    Game: https://www.roblox.com/games/78888520250166/PARKOUR-HUNTERS
+    Tag rules: some players are Hunters, everyone else is a Runner — don't get caught.
+    10 functions (call directly, or through getgenv().PH):
+       1. setSpeed(n)            6. setFlyUp(on[, speed])
+       2. setJumpPower(n)        7. teleportToNearest()
+       3. setGravity(n)          8. saveSpot()
+       4. setInfiniteJump(on)    9. returnToSpot()
+       5. setNoclip(on)         10. setPlayerESP(on)
+    Mobile: tap the round PH button (top-left) to show/hide the menu.
+]]
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local LocalPlayer = Players.LocalPlayer
+local originalGravity = Workspace.Gravity
+local CFG = {
+    speed = 32, speedOn = false,
+    jump = 120, jumpOn = false,
+    gravity = 60, gravityOn = false,
+    infJump = false,
+    noclip = false,
+    flyUp = false, flySpeed = 45,
+    esp = false,
+}
+local PH = {}
+local savedSpot = nil
+local noClipTouched = {}
+-- ============================================================
+-- Helpers
+-- ============================================================
+local function getHumanoid()
+    local char = LocalPlayer.Character
+    if not char then return nil, nil end
+    return char:FindFirstChildOfClass("Humanoid"), char
+end
+local function getRoot(char)
+    if not char then return nil end
+    return char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
+end
+-- Best-effort role guess for ESP coloring / labels.
+-- Game internals aren't public, so this checks Team name and common attributes.
+local function guessRole(p)
+    if p == LocalPlayer then return "You" end
+    local okTeam, team = pcall(function() return p.Team end)
+    if okTeam and team and team.Name then
+        local n = string.lower(team.Name)
+        if string.find(n, "hunt", 1, true) then return "Hunter" end
+        if string.find(n, "run", 1, true) or string.find(n, "surv", 1, true) or string.find(n, "hider", 1, true) then
+            return "Runner"
+        end
+    end
+    for _, k in ipairs({"Role", "role", "RoleName", "Status", "status", "Team", "team"}) do
+        local ok, v = pcall(function() return p:GetAttribute(k) end)
+        if ok and v ~= nil then
+            local s = string.lower(tostring(v))
+            if string.find(s, "hunt", 1, true) then return "Hunter" end
+            if string.find(s, "run", 1, true) or string.find(s, "surv", 1, true) or string.find(s, "hider", 1, true) then
+                return "Runner"
+            end
+        end
+    end
+    local ok, v = pcall(function() return p:GetAttribute("IsHunter") end)
+    if ok and v == true then return "Hunter" end
+    return "Player"
+end
+local function roleColor(role)
+    if role == "Hunter" then return Color3.fromRGB(255, 70, 70) end
+    if role == "Runner" then return Color3.fromRGB(70, 220, 130) end
+    if role == "You" then return Color3.fromRGB(255, 215, 80) end
+    return Color3.fromRGB(130, 175, 255)
+end
+local function getHudParent()
+    local ok, h = pcall(gethui)
+    if ok and h then return h end
+    local ok2, cg = pcall(function() return game:GetService("CoreGui") end)
+    if ok2 and cg then return cg end
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+local HUD = getHudParent()
+local function protectGui(gui)
+    if type(syn) == "table" and type(syn.protect_gui) == "function" then
+        pcall(syn.protect_gui, gui)
+    elseif type(protect_gui) == "function" then
+        pcall(protect_gui, gui)
+    end
+end
+local function addCorner(obj, r)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, r)
+    c.Parent = obj
+    return c
+end
+-- ============================================================
+-- The 10 functions
+-- ============================================================
+-- 1) Walk speed. PH.setSpeed(48) enables it; PH.setSpeed(false) turns it off.
+function PH.setSpeed(n)
+    if n == false then
+        CFG.speedOn = false
+        return
+    end
+    CFG.speed = math.clamp(tonumber(n) or CFG.speed, 1, 500)
+    CFG.speedOn = true
+end
+-- 2) Jump power. PH.setJumpPower(160) enables it; PH.setJumpPower(false) turns it off.
+function PH.setJumpPower(n)
+    if n == false then
+        CFG.jumpOn = false
+        return
+    end
+    CFG.jump = math.clamp(tonumber(n) or CFG.jump, 1, 2000)
+    CFG.jumpOn = true
+end
+-- 3) Workspace gravity. PH.setGravity(30) enables it; PH.setGravity(false) restores the original.
+function PH.setGravity(n)
+    if n == false then
+        CFG.gravityOn = false
+        return
+    end
+    CFG.gravity = math.clamp(tonumber(n) or CFG.gravity, -500, 500)
+    CFG.gravityOn = true
+end
+-- 4) Infinite jump (works with the mobile jump button too).
+function PH.setInfiniteJump(on)
+    CFG.infJump = on and true or false
+end
+-- 5) Noclip through walls / obstacles (character parts only).
+function PH.setNoclip(on)
+    CFG.noclip = on and true or false
+    if not CFG.noclip then
+        for part, orig in pairs(noClipTouched) do
+            if part and part.Parent then
+                pcall(function() part.CanCollide = orig end)
+            end
+        end
+        noClipTouched = {}
+    end
+end
+-- 6) Fly up: steady vertical lift, pair it with Noclip to pass parkour sections.
+function PH.setFlyUp(on, speed)
+    CFG.flyUp = on and true or false
+    if speed ~= nil then
+        CFG.flySpeed = math.clamp(tonumber(speed) or CFG.flySpeed, 5, 300)
+    end
+end
+-- 7) Teleport to the nearest other player (works great when a Hunter gets close).
+function PH.teleportToNearest()
+    local myChar = LocalPlayer.Character
+    local myRoot = getRoot(myChar)
+    if not myRoot then return end
+    local bestChar, bestDist = nil, math.huge
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character then
+            local root = getRoot(p.Character)
+            if root then
+                local d = (root.Position - myRoot.Position).Magnitude
+                if d < bestDist then
+                    bestDist = d
+                    bestChar = p.Character
+                end
+            end
+        end
+    end
+    if bestChar then
+        pcall(function() myChar:PivotTo(bestChar:GetPivot() + Vector3.new(0, 3, 0)) end)
+    end
+end
+-- 8) Save the current position (e.g. a safe high spot).
+function PH.saveSpot()
+    local char = LocalPlayer.Character
+    if char then savedSpot = char:GetPivot() end
+end
+-- 9) Jump straight back to the saved spot.
+function PH.returnToSpot()
+    local char = LocalPlayer.Character
+    if char and savedSpot then
+        pcall(function() char:PivotTo(savedSpot) end)
+    end
+end
+-- 10) Player ESP: Highlight + name/role/distance for every other player.
+function PH.setPlayerESP(on)
+    CFG.esp = on and true or false
+end
+if type(getgenv) == "function" then
+    getgenv().PH = PH
+end
+-- ============================================================
+-- Mobile GUI
+-- ============================================================
+local Theme = {
+    bg = Color3.fromRGB(22, 24, 29),
+    header = Color3.fromRGB(15, 17, 21),
+    row = Color3.fromRGB(32, 35, 43),
+    accent = Color3.fromRGB(61, 220, 132),
+    text = Color3.fromRGB(220, 224, 232),
+}
+local uiGui = Instance.new("ScreenGui")
+uiGui.Name = "PH_Toggle"
+uiGui.IgnoreGuiInset = true
+uiGui.ResetOnSpawn = false
+uiGui.DisplayOrder = 10001
+uiGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+uiGui.Parent = HUD
+protectGui(uiGui)
+local menuGui = Instance.new("ScreenGui")
+menuGui.Name = "PH_Menu"
+menuGui.IgnoreGuiInset = true
+menuGui.ResetOnSpawn = false
+menuGui.DisplayOrder = 10000
+menuGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+menuGui.Parent = HUD
+protectGui(menuGui)
+local toggleBtn = Instance.new("TextButton")
+toggleBtn.Name = "PH_ToggleButton"
+toggleBtn.Size = UDim2.fromOffset(48, 48)
+toggleBtn.Position = UDim2.fromOffset(12, 64)
+toggleBtn.Text = "PH"
+toggleBtn.Font = Enum.Font.SourceSansBold
+toggleBtn.TextSize = 16
+toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+toggleBtn.BackgroundColor3 = Theme.bg
+toggleBtn.BackgroundTransparency = 0.15
+toggleBtn.AutoButtonColor = false
+toggleBtn.BorderSizePixel = 0
+toggleBtn.Active = true
+toggleBtn.ZIndex = 10
+toggleBtn.Parent = uiGui
+do
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0.5, 0)
+    c.Parent = toggleBtn
+    local s = Instance.new("UIStroke")
+    s.Thickness = 1.5
+    s.Color = Theme.accent
+    s.Transparency = 0.25
+    s.Parent = toggleBtn
+end
+local menu = Instance.new("Frame")
+menu.Name = "PH_Menu"
+menu.Size = UDim2.fromOffset(236, 404)
+menu.Position = UDim2.new(0.5, -118, 0, 76)
+menu.BackgroundColor3 = Theme.bg
+menu.BorderSizePixel = 0
+menu.Parent = menuGui
+addCorner(menu, 8)
+local titleBar = Instance.new("Frame")
+titleBar.Name = "TitleBar"
+titleBar.Size = UDim2.new(1, 0, 0, 34)
+titleBar.BackgroundColor3 = Theme.header
+titleBar.BorderSizePixel = 0
+titleBar.Active = true
+titleBar.Parent = menu
+addCorner(titleBar, 8)
+local title = Instance.new("TextLabel")
+title.Name = "Title"
+title.Size = UDim2.new(1, -12, 1, 0)
+title.Position = UDim2.fromOffset(10, 0)
+title.BackgroundTransparency = 1
+title.Text = "PARKOUR HUNTERS"
+title.Font = Enum.Font.SourceSansBold
+title.TextSize = 15
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.TextColor3 = Theme.accent
+title.Parent = titleBar
+local body = Instance.new("Frame")
+body.Name = "Body"
+body.Size = UDim2.new(1, -16, 1, -44)
+body.Position = UDim2.fromOffset(8, 38)
+body.BackgroundTransparency = 1
+body.Parent = menu
+local layout = Instance.new("UIListLayout")
+layout.Padding = UDim.new(0, 5)
+layout.SortOrder = Enum.SortOrder.LayoutOrder
+layout.Parent = body
+local rowCount = 0
+local function nextOrder()
+    rowCount = rowCount + 1
+    return rowCount
+end
+local function styleRow(btn)
+    btn.BackgroundColor3 = Theme.row
+    btn.TextColor3 = Theme.text
+    btn.Font = Enum.Font.SourceSansBold
+    btn.TextSize = 13
+    btn.TextXAlignment = Enum.TextXAlignment.Left
+    btn.BorderSizePixel = 0
+    btn.Size = UDim2.new(1, 0, 0, 28)
+    btn.LayoutOrder = nextOrder()
+    addCorner(btn, 5)
+end
+local function addToggle(label, getter, setter)
+    local btn = Instance.new("TextButton")
+    btn.Text = ""
+    btn.Parent = body
+    styleRow(btn)
+    local function refresh()
+        local on = getter() and true or false
+        btn.Text = "  " .. label .. ": " .. (on and "ON" or "OFF")
+        btn.TextColor3 = on and Theme.accent or Theme.text
+    end
+    btn.MouseButton1Click:Connect(function()
+        setter(not getter())
+        refresh()
+    end)
+    refresh()
+end
+local function addAction(label, fn)
+    local btn = Instance.new("TextButton")
+    btn.Text = "  " .. label
+    btn.Parent = body
+    styleRow(btn)
+    btn.MouseButton1Click:Connect(fn)
+end
+addToggle("Speed 32", function() return CFG.speedOn end, function(on) PH.setSpeed(on and 32 or false) end)
+addToggle("Jump 120", function() return CFG.jumpOn end, function(on) PH.setJumpPower(on and 120 or false) end)
+addToggle("Low gravity 60", function() return CFG.gravityOn end, function(on) PH.setGravity(on and 60 or false) end)
+addToggle("Infinite jump", function() return CFG.infJump end, function(on) PH.setInfiniteJump(on) end)
+addToggle("Noclip", function() return CFG.noclip end, function(on) PH.setNoclip(on) end)
+addToggle("Fly up", function() return CFG.flyUp end, function(on) PH.setFlyUp(on) end)
+addToggle("Player ESP", function() return CFG.esp end, function(on) PH.setPlayerESP(on) end)
+addAction("TP to nearest player", function() PH.teleportToNearest() end)
+addAction("Save spot", function() PH.saveSpot() end)
+addAction("Return to spot", function() PH.returnToSpot() end)
+local function setMenuOpen(open)
+    menuGui.Enabled = open
+    toggleBtn.BackgroundColor3 = open and Theme.accent or Theme.bg
+    toggleBtn.TextColor3 = open and Color3.fromRGB(20, 24, 22) or Color3.fromRGB(255, 255, 255)
+end
+setMenuOpen(true)
+-- Tap the PH circle to toggle; drag it to move it.
+local btnDown, btnMoved, btnP0, btnStartPos = false, false, nil, nil
+local lastToggleAt = 0
+toggleBtn.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        btnDown = true
+        btnMoved = false
+        btnP0 = input.Position
+        btnStartPos = toggleBtn.Position
+    end
+end)
+UserInputService.InputChanged:Connect(function(input)
+    if btnDown and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local d = input.Position - btnP0
+        if math.abs(d.X) > 6 or math.abs(d.Y) > 6 then
+            btnMoved = true
+        end
+        if btnMoved then
+            toggleBtn.Position = UDim2.new(btnStartPos.X.Scale, btnStartPos.X.Offset + d.X, btnStartPos.Y.Scale, btnStartPos.Y.Offset + d.Y)
+        end
+    end
+end)
+UserInputService.InputEnded:Connect(function(input)
+    if btnDown and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+        btnDown = false
+        if not btnMoved and (os.clock() - lastToggleAt) > 0.2 then
+            lastToggleAt = os.clock()
+            setMenuOpen(not menuGui.Enabled)
+        end
+    end
+end)
+-- Right Shift also toggles the menu on keyboard.
+UserInputService.InputBegan:Connect(function(input)
+    if input.KeyCode == Enum.KeyCode.RightShift then
+        setMenuOpen(not menuGui.Enabled)
+    end
+end)
+-- Drag the panel by its title bar (mouse + touch).
+local dragging, dragStart, startPos = false, nil, nil
+local function beginDrag(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = menu.Position
+    end
+end
+titleBar.InputBegan:Connect(beginDrag)
+title.InputBegan:Connect(beginDrag)
+UserInputService.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local d = input.Position - dragStart
+        menu.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+    end
+end)
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = false
+    end
+end)
+-- ============================================================
+-- ESP rendering (function 10)
+-- ============================================================
+local espGui = Instance.new("ScreenGui")
+espGui.Name = "PH_ESP"
+espGui.IgnoreGuiInset = true
+espGui.ResetOnSpawn = false
+espGui.DisplayOrder = 9999
+espGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+espGui.Parent = HUD
+protectGui(espGui)
+local espObjs = {}
+local function clearESP(p)
+    local e = espObjs[p]
+    if e then
+        if e.hl then e.hl:Destroy() end
+        if e.label then e.label:Destroy() end
+        espObjs[p] = nil
+    end
+end
+local function updateESP()
+    for p in pairs(espObjs) do
+        if not CFG.esp or not p.Parent then
+            clearESP(p)
+        end
+    end
+    if not CFG.esp then return end
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character then
+            local char = p.Character
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            if hum and hum.Health > 0 then
+                local e = espObjs[p]
+                if e and e.char ~= char then
+                    clearESP(p)
+                    e = nil
+                end
+                if not e then
+                    local hl = Instance.new("Highlight")
+                    hl.Name = "PH_ESP"
+                    hl.Adornee = char
+                    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                    hl.FillTransparency = 0.6
+                    hl.OutlineSize = 2
+                    hl.Parent = char
+                    local label = Instance.new("TextLabel")
+                    label.Name = "PH_ESP_Label"
+                    label.BackgroundTransparency = 1
+                    label.TextSize = 13
+                    label.Font = Enum.Font.SourceSansBold
+                    label.TextStrokeTransparency = 0.3
+                    label.Size = UDim2.fromOffset(160, 16)
+                    label.AnchorPoint = Vector2.new(0.5, 1)
+                    label.Parent = espGui
+                    e = { hl = hl, label = label, char = char }
+                    espObjs[p] = e
+                end
+                local role = guessRole(p)
+                local col = roleColor(role)
+                e.hl.FillColor = col
+                e.hl.OutlineColor = col
+                local root = getRoot(char)
+                local head = char:FindFirstChild("Head") or root
+                if head then
+                    local pos = head.Position + Vector3.new(0, 2, 0)
+                    local sp = cam:WorldToViewportPoint(pos)
+                    if sp.Z > 0 then
+                        local dist = (pos - cam.CFrame.Position).Magnitude
+                        e.label.Position = UDim2.new(0, sp.X, 0, sp.Y)
+                        e.label.Text = string.format("[%s] %s  %d", role, p.DisplayName, dist)
+                        e.label.TextColor3 = col
+                        e.label.Visible = true
+                    else
+                        e.label.Visible = false
+                    end
+                end
+            else
+                clearESP(p)
+            end
+        else
+            clearESP(p)
+        end
+    end
+end
+Players.PlayerRemoving:Connect(function(p)
+    clearESP(p)
+end)
+-- ============================================================
+-- Main loop
+-- ============================================================
+local speedWasOn, jumpWasOn, gravityWasOn = false, false, false
+-- 4) Infinite jump: re-enter the jumping state on every jump request.
+UserInputService.JumpRequest:Connect(function()
+    if CFG.infJump then
+        local hum = getHumanoid()
+        if hum then
+            pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end)
+        end
+    end
+end)
+LocalPlayer.CharacterAdded:Connect(function()
+    noClipTouched = {}
+end)
+RunService.Stepped:Connect(function()
+    local hum, char = getHumanoid()
+    local root = getRoot(char)
+    -- 1) speed
+    if CFG.speedOn then
+        speedWasOn = true
+        if hum then hum.WalkSpeed = CFG.speed end
+    elseif speedWasOn then
+        speedWasOn = false
+        if hum then hum.WalkSpeed = 16 end
+    end
+    -- 2) jump power
+    if CFG.jumpOn then
+        jumpWasOn = true
+        if hum then
+            hum.UseJumpPower = true
+            hum.JumpPower = CFG.jump
+        end
+    elseif jumpWasOn then
+        jumpWasOn = false
+        if hum then hum.JumpPower = 50 end
+    end
+    -- 3) gravity
+    if CFG.gravityOn then
+        gravityWasOn = true
+        if Workspace.Gravity ~= CFG.gravity then Workspace.Gravity = CFG.gravity end
+    elseif gravityWasOn then
+        gravityWasOn = false
+        Workspace.Gravity = originalGravity
+    end
+    -- 5) noclip
+    if CFG.noclip and char then
+        for _, d in ipairs(char:GetDescendants()) do
+            if d:IsA("BasePart") and d.CanCollide then
+                noClipTouched[d] = d.CanCollide
+                d.CanCollide = false
+            end
+        end
+    end
+    -- 6) fly up (vertical lift; combine with Noclip)
+    if root then
+        local bv = root:FindFirstChild("PH_FlyUp")
+        if CFG.flyUp then
+            if not bv then
+                bv = Instance.new("BodyVelocity")
+                bv.Name = "PH_FlyUp"
+                bv.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+                bv.P = 8000
+                bv.Parent = root
+            end
+            bv.Velocity = Vector3.new(0, CFG.flySpeed, 0)
+        elseif bv then
+            bv:Destroy()
+        end
+    end
+    -- 10) ESP
+    updateESP()
+end)
