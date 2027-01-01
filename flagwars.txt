@@ -1,0 +1,1017 @@
+--[[
+    fw_hub.lua — Flag Wars single-file hub (executor Luau)
+    One file, one ScreenGui menu, Right Shift hides/shows the menu.
+    Tabs: ESP | AIM | CAPTURE
+    Requires an executor with:
+      - Instance.new + CoreGui/gethui access (menu)
+      - Drawing API for ESP / FOV circle (optional, falls back gracefully)
+      - hookmetamethod + getnamecallmethod for silent aim (optional)
+]]
+local Players     = game:GetService("Players")
+local RunService  = game:GetService("RunService")
+local UIS         = game:GetService("UserInputService")
+local Workspace   = game:GetService("Workspace")
+local LocalPlayer = Players.LocalPlayer
+-- ===========================================================================
+-- CONFIG (toggled live by the menu)
+-- ===========================================================================
+local CFG = {
+    flags = {
+        patterns = { "flag" },            -- flag part name substrings
+    },
+    esp = {
+        enabled    = true,
+        chams      = true,
+        showAllies = false,
+        showFlags  = true,
+        showTracer = true,
+        teamCheck  = true,
+        maxDist    = 2000,
+        boxColor   = Color3.fromRGB(255, 70, 70),
+        allyColor  = Color3.fromRGB(70, 200, 120),
+        textSize   = 13,
+    },
+    aim = {
+        enabled       = true,
+        mode          = "silent",         -- "silent" | "camera"
+        alwaysOn      = true,             -- false = hold CFG.aim.key (E)
+        key           = Enum.KeyCode.E,
+        fov           = 180,
+        smooth        = 0.3,
+        teamCheck     = true,
+        maxDist       = 1200,
+        partName      = "Head",
+        usePrediction = true,
+        bulletSpeed   = 600,
+        hitbox        = false,
+        hitboxScale   = 2.5,
+        showFov       = true,
+    },
+    ctf = {
+        enabled     = false,
+        grabWait    = 0.18,
+        returnWait  = 0.30,
+        loopDelay   = 0.10,
+        teleportYUp = 1.5,
+        baseYUp     = 4,
+        useTouch    = true,
+    },
+}
+if getgenv then getgenv().FW_CFG = CFG end
+-- ===========================================================================
+-- SHARED HELPERS
+-- ===========================================================================
+local flags = {}
+local function isFlagPart(inst)
+    if not inst:IsA("BasePart") then return false end
+    local n = inst.Name:lower()
+    for _, pat in ipairs(CFG.flags.patterns) do
+        if n:find(pat:lower(), 1, true) then return true end
+    end
+    return false
+end
+pcall(function()
+    for _, d in ipairs(Workspace:GetDescendants()) do
+        if isFlagPart(d) then flags[d] = true end
+    end
+end)
+Workspace.DescendantAdded:Connect(function(inst)
+    if isFlagPart(inst) then flags[inst] = true end
+end)
+Workspace.DescendantRemoving:Connect(function(inst)
+    flags[inst] = nil
+end)
+local function myTeamKey()
+    local team = LocalPlayer.Team
+    if team and team.Name then
+        local n = team.Name:lower()
+        if n:find("red") then return "red" end
+        if n:find("blue") then return "blue" end
+        return n
+    end
+    return nil
+end
+local function flagTeamKey(part)
+    local n = (part.Name .. "|" .. (part.Parent and part.Parent.Name or "")):lower()
+    if n:find("red") then return "red" end
+    if n:find("blue") then return "blue" end
+    local attr = part:GetAttribute("Team")
+    if typeof(attr) == "string" then
+        local a = attr:lower()
+        if a:find("red") then return "red" end
+        if a:find("blue") then return "blue" end
+    end
+    return nil
+end
+local function flagTeamInfo(part)
+    local key = flagTeamKey(part)
+    if key == "red" then return "RED", Color3.fromRGB(255, 85, 85) end
+    if key == "blue" then return "BLUE", Color3.fromRGB(85, 145, 255) end
+    return "FLAG", Color3.fromRGB(255, 220, 70)
+end
+local function carrierOf(part)
+    local p = part
+    for _ = 1, 4 do
+        p = p.Parent
+        if not p then return nil end
+        local ok, player = pcall(function() return Players:GetPlayerFromCharacter(p) end)
+        if ok and player then return player end
+    end
+    return nil
+end
+local function isCarried(part)
+    local p = part
+    for _ = 1, 4 do
+        p = p.Parent
+        if not p then return false end
+        if p:FindFirstChildOfClass("Humanoid") then return true end
+    end
+    return false
+end
+-- ===========================================================================
+-- ESP
+-- ===========================================================================
+if not Drawing then
+    warn("[FW-HUB] no Drawing API — ESP disabled (aim + capture still work)")
+else
+    local cache = {}
+    local function newObjects()
+        local o = {}
+        o.box = Drawing.new("Square")
+        o.box.Thickness = 1
+        o.box.Filled    = false
+        o.box.Visible   = false
+        o.hpBg = Drawing.new("Square")
+        o.hpBg.Filled    = true
+        o.hpBg.Thickness = 0
+        o.hpBg.Color     = Color3.fromRGB(15, 15, 15)
+        o.hpBg.Visible   = false
+        o.hpFill = Drawing.new("Square")
+        o.hpFill.Filled    = true
+        o.hpFill.Thickness = 0
+        o.hpFill.Visible   = false
+        o.name = Drawing.new("Text")
+        o.name.Size    = CFG.esp.textSize
+        o.name.Center  = true
+        o.name.Outline = true
+        o.name.Visible = false
+        o.dist = Drawing.new("Text")
+        o.dist.Size    = CFG.esp.textSize - 1
+        o.dist.Center  = true
+        o.dist.Outline = true
+        o.dist.Visible = false
+        o.tracer = Drawing.new("Line")
+        o.tracer.Thickness = 1
+        o.tracer.Transparency = 0.45
+        o.tracer.Visible = false
+        return o
+    end
+    local function removeObjects(o)
+        if not o then return end
+        for _, k in ipairs({ "box", "hpBg", "hpFill", "name", "dist", "tracer" }) do
+            pcall(function() o[k]:Remove() end)
+        end
+    end
+    local function setVisible(o, v)
+        local E = CFG.esp
+        o.box.Visible    = v
+        o.hpBg.Visible   = v
+        o.hpFill.Visible = v
+        o.name.Visible   = v
+        o.dist.Visible   = v
+        o.tracer.Visible = v and E.showTracer
+    end
+    local function hpColor(hp)
+        return Color3.fromRGB(math.floor(255 * (1 - hp)), math.floor(255 * hp), 60)
+    end
+    local flagDraw = {}
+    local function newFlagDraw()
+        local d = {}
+        d.text = Drawing.new("Text")
+        d.text.Size    = CFG.esp.textSize
+        d.text.Center  = true
+        d.text.Outline = true
+        d.text.Visible = false
+        d.sub = Drawing.new("Text")
+        d.sub.Size    = CFG.esp.textSize - 2
+        d.sub.Center  = true
+        d.sub.Outline = true
+        d.sub.Visible = false
+        return d
+    end
+    local function freeFlagDraw(d)
+        pcall(function() d.text:Remove() end)
+        pcall(function() d.sub:Remove() end)
+    end
+    RunService.RenderStepped:Connect(function()
+        local cam = Workspace.CurrentCamera
+        if not cam then return end
+        local E = CFG.esp
+        local vp = cam.ViewportSize
+        local myTeam = LocalPlayer.Team
+        local originX, originY = vp.X * 0.5, vp.Y
+        for _, pl in ipairs(Players:GetPlayers()) do
+            if pl ~= LocalPlayer then
+                local o = cache[pl]
+                if not o then
+                    o = newObjects()
+                    cache[pl] = o
+                end
+                local char = pl.Character
+                local hum  = char and char:FindFirstChildOfClass("Humanoid")
+                local root = char and char:FindFirstChild("HumanoidRootPart")
+                local head = char and char:FindFirstChild("Head")
+                local ally = E.teamCheck and myTeam ~= nil and pl.Team == myTeam
+                local on = E.enabled and hum ~= nil and hum.Health > 0 and root ~= nil and head ~= nil
+                if on and ally and not E.showAllies then on = false end
+                local dist = 0
+                if on then
+                    dist = (cam.CFrame.Position - root.Position).Magnitude
+                    if dist > E.maxDist then on = false end
+                end
+                -- chams
+                if char then
+                    local cham = char:FindFirstChild("FW_Chams")
+                    local want = E.chams and E.enabled and on
+                    if want then
+                        if not cham then
+                            cham = Instance.new("Highlight")
+                            cham.Name = "FW_Chams"
+                            cham.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                            cham.FillTransparency = 0.55
+                            cham.OutlineTransparency = 0
+                            cham.Parent = char
+                        end
+                        cham.Adornee = char
+                        local c = ally and E.allyColor or E.boxColor
+                        cham.FillColor = c
+                        cham.OutlineColor = c
+                    elseif cham then
+                        cham:Destroy()
+                    end
+                end
+                if not on then
+                    setVisible(o, false)
+                else
+                    local sh, onH = cam:WorldToViewportPoint(head.Position + Vector3.new(0, 0.6, 0))
+                    local sf, onF = cam:WorldToViewportPoint(root.Position - Vector3.new(0, 3.0, 0))
+                    if not (onH or onF) then
+                        setVisible(o, false)
+                    else
+                        local x1, y1 = sh.X, sh.Y
+                        local x2, y2 = sf.X, sf.Y
+                        local h = math.abs(y2 - y1)
+                        local w = h * 0.58
+                        local bx = (x1 + x2) * 0.5 - w * 0.5
+                        local by = math.min(y1, y2)
+                        if h < 8 then h = 8; w = h * 0.58 end
+                        local color = ally and E.allyColor or E.boxColor
+                        o.box.Position = Vector2.new(bx, by)
+                        o.box.Size     = Vector2.new(w, h)
+                        o.box.Color    = color
+                        local hp = hum.Health / math.max(hum.MaxHealth, 1)
+                        local fh = h * hp
+                        o.hpBg.Position   = Vector2.new(bx - 6, by)
+                        o.hpBg.Size       = Vector2.new(5, h)
+                        o.hpFill.Position = Vector2.new(bx - 6, by + (h - fh))
+                        o.hpFill.Size     = Vector2.new(5, fh)
+                        o.hpFill.Color    = hpColor(hp)
+                        o.name.Text     = pl.DisplayName
+                        o.name.Position = Vector2.new(bx + w * 0.5, by - E.textSize - 4)
+                        o.name.Color    = Color3.fromRGB(255, 255, 255)
+                        o.dist.Text     = string.format("%d", math.floor(dist + 0.5))
+                        o.dist.Position = Vector2.new(bx + w * 0.5, by + h + 3)
+                        o.dist.Color    = Color3.fromRGB(210, 210, 210)
+                        o.tracer.From  = Vector2.new(originX, originY)
+                        o.tracer.To    = Vector2.new(bx + w * 0.5, by + h)
+                        o.tracer.Color = color
+                        setVisible(o, true)
+                    end
+                end
+            end
+        end
+        -- flag markers
+        if E.enabled and E.showFlags then
+            for part in pairs(flags) do
+                local d = flagDraw[part]
+                if part.Parent then
+                    if not d then
+                        d = newFlagDraw()
+                        flagDraw[part] = d
+                    end
+                    local dist = (cam.CFrame.Position - part.Position).Magnitude
+                    if dist <= E.maxDist then
+                        local sp, onScreen = cam:WorldToViewportPoint(part.Position)
+                        if onScreen then
+                            local owner, color = flagTeamInfo(part)
+                            local carrier = carrierOf(part)
+                            local sub = string.format("%s · %d", owner, math.floor(dist + 0.5))
+                            if carrier then
+                                sub = carrier.DisplayName .. " · " .. sub
+                            end
+                            d.text.Text     = part.Name
+                            d.text.Position = Vector2.new(sp.X, sp.Y - 22)
+                            d.text.Color    = color
+                            d.text.Visible  = true
+                            d.sub.Text     = sub
+                            d.sub.Position = Vector2.new(sp.X, sp.Y - 8)
+                            d.sub.Color    = color
+                            d.sub.Visible  = true
+                        else
+                            d.text.Visible = false
+                            d.sub.Visible  = false
+                        end
+                    else
+                        d.text.Visible = false
+                        d.sub.Visible  = false
+                    end
+                elseif d then
+                    freeFlagDraw(d)
+                    flagDraw[part] = nil
+                end
+            end
+        else
+            for _, d in pairs(flagDraw) do
+                d.text.Visible = false
+                d.sub.Visible  = false
+            end
+        end
+    end)
+    Players.PlayerRemoving:Connect(function(pl)
+        local o = cache[pl]
+        if o then
+            removeObjects(o)
+            cache[pl] = nil
+        end
+    end)
+end
+-- ===========================================================================
+-- AIM (silent + camera), prediction, hitbox expander
+-- ===========================================================================
+local cam = Workspace.CurrentCamera
+Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+    cam = Workspace.CurrentCamera
+end)
+local silentTarget = nil
+local silentPoint  = nil
+-- ---------------------------------------------------------------------------
+-- hitbox expander
+-- ---------------------------------------------------------------------------
+local hbOrig = {}
+local function expandHitboxes(enable)
+    if enable then
+        for part in pairs(hbOrig) do
+            if not part.Parent then hbOrig[part] = nil end
+        end
+        local A = CFG.aim
+        for _, pl in ipairs(Players:GetPlayers()) do
+            if pl ~= LocalPlayer then
+                local char = pl.Character
+                if char then
+                    for _, name in ipairs({ "HumanoidRootPart", "Head", "UpperTorso", "Torso" }) do
+                        local part = char:FindFirstChild(name)
+                        if part and part:IsA("BasePart") and not hbOrig[part] then
+                            hbOrig[part] = { size = part.Size, transp = part.Transparency }
+                            local ok = pcall(function()
+                                part.Size = Vector3.new(
+                                    math.max(part.Size.X, 2) * A.hitboxScale,
+                                    math.max(part.Size.Y, 2) * A.hitboxScale,
+                                    math.max(part.Size.Z, 2) * A.hitboxScale
+                                )
+                                part.Transparency = 0.6
+                            end)
+                            if not ok then
+                                hbOrig[part] = nil
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    else
+        for part, orig in pairs(hbOrig) do
+            pcall(function()
+                part.Size = orig.size
+                part.Transparency = orig.transp
+            end)
+            hbOrig[part] = nil
+        end
+    end
+end
+-- ---------------------------------------------------------------------------
+-- target selection
+-- ---------------------------------------------------------------------------
+local function aiming()
+    local A = CFG.aim
+    if not A.enabled then return false end
+    if A.alwaysOn then return true end
+    return UIS:IsKeyDown(A.key)
+end
+local function predictPoint(part, dist)
+    local p = part.Position
+    local A = CFG.aim
+    if A.usePrediction and A.bulletSpeed and A.bulletSpeed > 0 then
+        local v
+        local ok = pcall(function() v = part.AssemblyLinearVelocity end)
+        if not ok or not v then
+            ok = pcall(function() v = part.Velocity end)
+        end
+        if ok and v then
+            p = p + v * (dist / A.bulletSpeed)
+        end
+    end
+    return p
+end
+local function getTarget()
+    if not cam then return nil end
+    local A = CFG.aim
+    local vp = cam.ViewportSize
+    local centre = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+    local myTeam = LocalPlayer.Team
+    local bestPart, bestPlayer, bestScore, bestPoint
+    for _, pl in ipairs(Players:GetPlayers()) do
+        if pl ~= LocalPlayer then
+            local char = pl.Character
+            local hum  = char and char:FindFirstChildOfClass("Humanoid")
+            local part = char and char:FindFirstChild(A.partName)
+            if hum and hum.Health > 0 and part then
+                local skip = A.teamCheck and myTeam ~= nil and pl.Team == myTeam
+                if not skip then
+                    local dist = (cam.CFrame.Position - part.Position).Magnitude
+                    if dist <= A.maxDist then
+                        local point = predictPoint(part, dist)
+                        local sp, onScreen = cam:WorldToViewportPoint(point)
+                        local d = (Vector2.new(sp.X, sp.Y) - centre).Magnitude
+                        if onScreen and d <= A.fov then
+                            if not bestScore or d < bestScore then
+                                bestScore  = d
+                                bestPart   = part
+                                bestPlayer = pl
+                                bestPoint  = point
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return bestPart, bestPlayer, bestPoint
+end
+-- ---------------------------------------------------------------------------
+-- FOV circle
+-- ---------------------------------------------------------------------------
+local fovCircle
+if Drawing then
+    fovCircle = Drawing.new("Circle")
+    fovCircle.Thickness = 1
+    fovCircle.Transparency = 0.5
+    fovCircle.Color = Color3.fromRGB(255, 255, 255)
+    fovCircle.Visible = false
+end
+-- ---------------------------------------------------------------------------
+-- render loop
+-- ---------------------------------------------------------------------------
+RunService.RenderStepped:Connect(function()
+    local A = CFG.aim
+    if fovCircle then
+        local vp = cam and cam.ViewportSize
+        if vp then
+            fovCircle.Visible  = A.enabled and A.showFov
+            fovCircle.Position = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+            fovCircle.Radius   = A.fov
+        end
+    end
+    if A.hitbox then
+        expandHitboxes(true)
+    end
+    if not aiming() then
+        silentTarget = nil
+        silentPoint  = nil
+        return
+    end
+    local part, player, point = getTarget()
+    if A.mode == "silent" then
+        silentTarget = part
+        silentPoint  = point
+        return
+    end
+    -- camera mode: make sure silent-aim state doesn't carry over
+    silentTarget = nil
+    silentPoint  = nil
+    if part and cam then
+        local goal = CFrame.lookAt(cam.CFrame.Position, point)
+        if A.smooth >= 1 then
+            cam.CFrame = goal
+        else
+            cam.CFrame = cam.CFrame:Lerp(goal, A.smooth)
+        end
+    end
+end)
+-- ---------------------------------------------------------------------------
+-- silent aim: ray rewrites
+-- ---------------------------------------------------------------------------
+if hookmetamethod and getnamecallmethod then
+    pcall(function()
+        local oldNamecall
+        oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+            local method = getnamecallmethod()
+            if silentPoint then
+                local isRay = method == "FindPartOnRay"
+                    or method == "FindPartOnRayWithWhitelist"
+                    or method == "FindPartOnRayWithIgnoreList"
+                    or method == "Raycast"
+                if isRay then
+                    local args   = { ... }
+                    local origin = cam and cam.CFrame.Position or args[1]
+                    local dir    = silentPoint - origin
+                    if method == "Raycast" then
+                        args[1] = Ray.new(origin, dir)
+                    else
+                        args[1] = origin
+                        args[2] = dir
+                    end
+                    return oldNamecall(self, table.unpack(args))
+                end
+            end
+            return oldNamecall(self, ...)
+        end)
+    end)
+end
+-- ---------------------------------------------------------------------------
+-- silent aim: mouse.Hit / mouse.Target
+-- ---------------------------------------------------------------------------
+if hookmetamethod then
+    pcall(function()
+        local mouse = LocalPlayer:GetMouse()
+        local oldIndex
+        oldIndex = hookmetamethod(game, "__index", function(self, key)
+            if silentPoint and self == mouse then
+                if key == "Hit" then
+                    return CFrame.new(silentPoint)
+                elseif key == "Target" and silentTarget then
+                    return silentTarget
+                end
+            end
+            return oldIndex(self, key)
+        end)
+    end)
+end
+-- ===========================================================================
+-- AUTO-CAPTURE (CTF)
+-- ===========================================================================
+local fireTouch = firetouchinterest
+local basePos
+local lastBaseAttempt = 0
+local function findBase()
+    local color = LocalPlayer.TeamColor
+    local key = myTeamKey()
+    local fallback
+    for _, d in ipairs(Workspace:GetDescendants()) do
+        if d:IsA("SpawnLocation") then
+            if not d.Neutral and color and d.TeamColor == color then
+                return d.Position
+            elseif not fallback and key and d.Name:lower():find(key, 1, true) then
+                fallback = d.Position
+            end
+        end
+    end
+    return fallback
+end
+local function getBase()
+    if basePos then return basePos end
+    if os.clock() - lastBaseAttempt < 2 then return nil end
+    lastBaseAttempt = os.clock()
+    basePos = findBase()
+    if not basePos then
+        lastBaseAttempt = os.clock() - 1
+    end
+    return basePos
+end
+local function pickEnemyFlag(base)
+    local myKey = myTeamKey()
+    local best, bestScore
+    for part in pairs(flags) do
+        if part.Parent and not isCarried(part) then
+            local team = flagTeamKey(part)
+            local isEnemy = myKey == nil or team ~= myKey
+            if isEnemy then
+                local score = (part.Position - base).Magnitude
+                if not bestScore or score > bestScore then
+                    best, bestScore = part, score
+                end
+            end
+        end
+    end
+    return best
+end
+task.spawn(function()
+    while true do
+        local C = CFG.ctf
+        if C.enabled then
+            local char = LocalPlayer.Character
+            local hum  = char and char:FindFirstChildOfClass("Humanoid")
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            if root and hum and hum.Health > 0 then
+                local base = getBase()
+                if base then
+                    local flag = pickEnemyFlag(base)
+                    if flag then
+                        root.CFrame = CFrame.new(flag.Position + Vector3.new(0, C.teleportYUp, 0))
+                        if C.useTouch and fireTouch then
+                            pcall(function()
+                                fireTouch(flag, root, 0)
+                                task.wait()
+                                fireTouch(flag, root, 1)
+                            end)
+                        end
+                        task.wait(C.grabWait)
+                        root.CFrame = CFrame.new(base + Vector3.new(0, C.baseYUp, 0))
+                        task.wait(C.returnWait)
+                    end
+                end
+            end
+        end
+        task.wait(CFG.ctf.loopDelay)
+    end
+end)
+-- ===========================================================================
+-- MENU
+-- ===========================================================================
+local function buildMenu()
+    local parentGui
+    if gethui then
+        local ok, ret = pcall(gethui)
+        if ok and ret then parentGui = ret end
+    end
+    if not parentGui then
+        local ok, cg = pcall(function() return game:GetService("CoreGui") end)
+        if ok and cg then parentGui = cg end
+    end
+    if not parentGui then
+        parentGui = LocalPlayer:WaitForChild("PlayerGui")
+    end
+    local Theme = {
+        bg       = Color3.fromRGB(22, 24, 29),
+        header   = Color3.fromRGB(15, 17, 21),
+        row      = Color3.fromRGB(32, 35, 43),
+        track    = Color3.fromRGB(50, 54, 64),
+        text     = Color3.fromRGB(235, 238, 244),
+        dim      = Color3.fromRGB(140, 146, 158),
+        accent   = Color3.fromRGB(61, 220, 132),
+        off      = Color3.fromRGB(70, 75, 88),
+        tabOn    = Color3.fromRGB(40, 44, 54),
+    }
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "FW_Hub_GUI"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 9999
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = parentGui
+    local main = Instance.new("Frame")
+    main.Name = "Main"
+    main.Size = UDim2.new(0, 320, 0, 430)
+    main.Position = UDim2.new(0.5, -160, 0.5, -215)
+    main.BackgroundColor3 = Theme.bg
+    main.BorderSizePixel = 0
+    main.ClipsDescendants = true
+    main.Parent = gui
+    Instance.new("UICorner", main).CornerRadius = UDim.new(0, 8)
+    -- title bar ---------------------------------------------------------
+    local bar = Instance.new("Frame")
+    bar.Size = UDim2.new(1, 0, 0, 36)
+    bar.BackgroundColor3 = Theme.header
+    bar.BorderSizePixel = 0
+    bar.Active = true
+    bar.Parent = main
+    local title = Instance.new("TextLabel")
+    title.Text = "Flag Wars Hub"
+    title.Size = UDim2.new(0, 200, 1, 0)
+    title.Position = UDim2.new(0, 12, 0, 0)
+    title.BackgroundTransparency = 1
+    title.TextColor3 = Theme.text
+    title.TextSize = 15
+    title.Font = Enum.Font.GothamBold
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = bar
+    local hint = Instance.new("TextLabel")
+    hint.Text = "Right Shift to hide"
+    hint.Size = UDim2.new(0, 140, 1, 0)
+    hint.Position = UDim2.new(1, -148, 0, 0)
+    hint.BackgroundTransparency = 1
+    hint.TextColor3 = Theme.dim
+    hint.TextSize = 11
+    hint.Font = Enum.Font.Gotham
+    hint.TextXAlignment = Enum.TextXAlignment.Right
+    hint.Parent = bar
+    -- tabs ---------------------------------------------------------------
+    local tabBar = Instance.new("Frame")
+    tabBar.Size = UDim2.new(1, 0, 0, 30)
+    tabBar.Position = UDim2.new(0, 0, 0, 36)
+    tabBar.BackgroundColor3 = Theme.bg
+    tabBar.BorderSizePixel = 0
+    tabBar.Parent = main
+    -- body ---------------------------------------------------------------
+    local body = Instance.new("Frame")
+    body.Size = UDim2.new(1, 0, 1, -74)
+    body.Position = UDim2.new(0, 0, 0, 66)
+    body.BackgroundTransparency = 1
+    body.Parent = main
+    local pages, tabBtns = {}, {}
+    local function makeTab(i, label)
+        local btn = Instance.new("TextButton")
+        btn.Text = label
+        btn.Size = UDim2.new(0, 100, 1, -6)
+        btn.Position = UDim2.new(0, 4 + (i - 1) * 104, 0, 4)
+        btn.BackgroundColor3 = Theme.bg
+        btn.BorderSizePixel = 0
+        btn.AutoButtonColor = false
+        btn.TextColor3 = Theme.text
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 12
+        btn.Parent = tabBar
+        Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
+        tabBtns[i] = btn
+        local page = Instance.new("ScrollingFrame")
+        page.Size = UDim2.new(1, 0, 1, 0)
+        page.BackgroundTransparency = 1
+        page.BorderSizePixel = 0
+        page.ScrollBarThickness = 3
+        page.ScrollBarImageColor3 = Theme.accent
+        page.CanvasSize = UDim2.new(0, 0, 0, 0)
+        page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+        page.Visible = false
+        page.Parent = body
+        local layout = Instance.new("UIListLayout")
+        layout.Padding = UDim.new(0, 6)
+        layout.SortOrder = Enum.SortOrder.LayoutOrder
+        layout.Parent = page
+        pages[i] = page
+        btn.MouseButton1Click:Connect(function()
+            for idx, p in ipairs(pages) do
+                p.Visible = (idx == i)
+                tabBtns[idx].BackgroundColor3 = (idx == i) and Theme.tabOn or Theme.bg
+                tabBtns[idx].TextColor3 = (idx == i) and Theme.accent or Theme.text
+            end
+        end)
+    end
+    local rowOrder = 0
+    local function nextRow(parent)
+        rowOrder = rowOrder + 1
+        return rowOrder
+    end
+    local function makeRow(parent)
+        local row = Instance.new("Frame")
+        row.Size = UDim2.new(1, -12, 0, 30)
+        row.BackgroundColor3 = Theme.row
+        row.BorderSizePixel = 0
+        row.LayoutOrder = nextRow(parent)
+        row.Parent = parent
+        Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+        return row
+    end
+    local function makeLabel(parent, text, color, size)
+        local l = Instance.new("TextLabel")
+        l.Text = text
+        l.BackgroundTransparency = 1
+        l.TextColor3 = color or Theme.text
+        l.TextSize = size or 13
+        l.Font = Enum.Font.Gotham
+        l.TextXAlignment = Enum.TextXAlignment.Left
+        l.Parent = parent
+        return l
+    end
+    local function makeToggle(parent, label, tbl, key, onChanged)
+        local row = makeRow(parent)
+        local lbl = makeLabel(row, label)
+        lbl.Size = UDim2.new(0, 190, 1, 0)
+        lbl.Position = UDim2.new(0, 10, 0, 0)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(0, 48, 0, 20)
+        btn.Position = UDim2.new(1, -58, 0.5, -10)
+        btn.BorderSizePixel = 0
+        btn.AutoButtonColor = false
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 12
+        btn.Parent = row
+        Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 4)
+        local function refresh()
+            local on = tbl[key]
+            btn.Text = on and "ON" or "OFF"
+            btn.BackgroundColor3 = on and Theme.accent or Theme.off
+            btn.TextColor3 = on and Color3.fromRGB(10, 20, 12) or Color3.fromRGB(210, 214, 222)
+        end
+        btn.MouseButton1Click:Connect(function()
+            tbl[key] = not tbl[key]
+            refresh()
+            if onChanged then onChanged(tbl[key]) end
+        end)
+        refresh()
+    end
+    local function makeChoice(parent, label, tbl, key, options, onChanged)
+        local row = makeRow(parent)
+        local lbl = makeLabel(row, label)
+        lbl.Size = UDim2.new(0, 190, 1, 0)
+        lbl.Position = UDim2.new(0, 10, 0, 0)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(0, 80, 0, 20)
+        btn.Position = UDim2.new(1, -88, 0.5, -10)
+        btn.BorderSizePixel = 0
+        btn.AutoButtonColor = false
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 11
+        btn.BackgroundColor3 = Theme.track
+        btn.TextColor3 = Theme.text
+        btn.Parent = row
+        Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 4)
+        local function refresh()
+            btn.Text = tostring(tbl[key]):upper()
+        end
+        btn.MouseButton1Click:Connect(function()
+            local cur = tbl[key]
+            local idx = 1
+            for i, v in ipairs(options) do
+                if v == cur then
+                    idx = i
+                    break
+                end
+            end
+            idx = idx % #options + 1
+            tbl[key] = options[idx]
+            refresh()
+            if onChanged then onChanged(tbl[key]) end
+        end)
+        refresh()
+    end
+    local function makeSlider(parent, label, tbl, key, min, max, step, fmt, onChanged)
+        local row = Instance.new("Frame")
+        row.Size = UDim2.new(1, -12, 0, 44)
+        row.BackgroundColor3 = Theme.row
+        row.BorderSizePixel = 0
+        row.LayoutOrder = nextRow(parent)
+        row.Parent = parent
+        Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+        local lbl = makeLabel(row, label, nil, 12)
+        lbl.Size = UDim2.new(0, 150, 0, 18)
+        lbl.Position = UDim2.new(0, 10, 0, 4)
+        local val = makeLabel(row, "", Theme.accent, 12)
+        val.Size = UDim2.new(0, 130, 0, 18)
+        val.Position = UDim2.new(1, -140, 0, 4)
+        val.TextXAlignment = Enum.TextXAlignment.Right
+        local track = Instance.new("Frame")
+        track.Size = UDim2.new(1, -20, 0, 6)
+        track.Position = UDim2.new(0, 10, 0, 30)
+        track.BackgroundColor3 = Theme.track
+        track.BorderSizePixel = 0
+        track.Active = true
+        track.Parent = row
+        Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+        local fill = Instance.new("Frame")
+        fill.Size = UDim2.new(0, 0, 1, 0)
+        fill.BackgroundColor3 = Theme.accent
+        fill.BorderSizePixel = 0
+        fill.Parent = track
+        Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
+        local dragging = false
+        local function refreshDisplay()
+            local v = tbl[key]
+            local frac = math.clamp((v - min) / (max - min), 0, 1)
+            fill.Size = UDim2.new(frac, 0, 1, 0)
+            val.Text = fmt and fmt(v) or tostring(v)
+        end
+        local function setByX(x)
+            local abs = track.AbsolutePosition.X
+            local w = track.AbsoluteSize.X
+            if w <= 0 then return end
+            local frac = math.clamp((x - abs) / w, 0, 1)
+            local v = min + frac * (max - min)
+            if step and step > 0 then
+                v = math.floor(v / step + 0.5) * step
+            end
+            v = math.clamp(v, min, max)
+            tbl[key] = v
+            refreshDisplay()
+            if onChanged then onChanged(v) end
+        end
+        track.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1
+                or input.UserInputType == Enum.UserInputType.Touch then
+                dragging = true
+                setByX(input.Position.X)
+            end
+        end)
+        UIS.InputChanged:Connect(function(input)
+            if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+                or input.UserInputType == Enum.UserInputType.Touch) then
+                setByX(input.Position.X)
+            end
+        end)
+        UIS.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1
+                or input.UserInputType == Enum.UserInputType.Touch then
+                dragging = false
+            end
+        end)
+        refreshDisplay()
+    end
+    local function makeNote(parent, text)
+        local row = Instance.new("Frame")
+        row.Size = UDim2.new(1, -12, 0, 24)
+        row.BackgroundTransparency = 1
+        row.LayoutOrder = nextRow(parent)
+        row.Parent = parent
+        local lbl = makeLabel(row, text, Theme.dim, 11)
+        lbl.Size = UDim2.new(1, 0, 1, 0)
+        lbl.Position = UDim2.new(0, 2, 0, 0)
+    end
+    -- tabs and pages ------------------------------------------------------
+    makeTab(1, "ESP")
+    makeTab(2, "AIM")
+    makeTab(3, "CAPTURE")
+    local espPage, aimPage, ctfPage = pages[1], pages[2], pages[3]
+    -- ESP page
+    makeToggle(espPage, "ESP enabled", CFG.esp, "enabled")
+    makeToggle(espPage, "Chams (Highlight)", CFG.esp, "chams")
+    makeToggle(espPage, "Tracers", CFG.esp, "showTracer")
+    makeToggle(espPage, "Flag markers", CFG.esp, "showFlags")
+    makeToggle(espPage, "Show allies", CFG.esp, "showAllies")
+    makeToggle(espPage, "Team check", CFG.esp, "teamCheck")
+    makeSlider(espPage, "Max distance", CFG.esp, "maxDist", 400, 5000, 100, function(v)
+        return string.format("%d studs", v)
+    end)
+    -- AIM page
+    makeToggle(aimPage, "Aimbot enabled", CFG.aim, "enabled")
+    makeChoice(aimPage, "Mode", CFG.aim, "mode", { "silent", "camera" })
+    makeToggle(aimPage, "Always on (off: hold E)", CFG.aim, "alwaysOn")
+    makeSlider(aimPage, "FOV", CFG.aim, "fov", 40, 400, 5, function(v)
+        return string.format("%d px", v)
+    end)
+    makeSlider(aimPage, "Smooth (camera)", CFG.aim, "smooth", 0.05, 1, 0.05, function(v)
+        return string.format("%.2f", v)
+    end)
+    makeToggle(aimPage, "Prediction", CFG.aim, "usePrediction")
+    makeSlider(aimPage, "Bullet speed", CFG.aim, "bulletSpeed", 100, 1500, 25, function(v)
+        return string.format("%d", v)
+    end)
+    makeToggle(aimPage, "Hitbox expander", CFG.aim, "hitbox", function(on)
+        expandHitboxes(on)
+    end)
+    makeSlider(aimPage, "Hitbox scale", CFG.aim, "hitboxScale", 1.5, 6, 0.1, function(v)
+        return string.format("x%.1f", v)
+    end)
+    makeToggle(aimPage, "Show FOV circle", CFG.aim, "showFov")
+    -- CAPTURE page
+    makeToggle(ctfPage, "Auto-capture enabled", CFG.ctf, "enabled", function(on)
+        if on then
+            basePos = nil
+            lastBaseAttempt = 0
+        end
+    end)
+    makeSlider(ctfPage, "Grab wait", CFG.ctf, "grabWait", 0.05, 1, 0.01, function(v)
+        return string.format("%.2fs", v)
+    end)
+    makeSlider(ctfPage, "Return wait", CFG.ctf, "returnWait", 0.1, 1.5, 0.05, function(v)
+        return string.format("%.2fs", v)
+    end)
+    makeNote(ctfPage, "Teleport grab -> back to base. Tune waits if captures don't register.")
+    makeNote(ctfPage, "Flags are matched by name substring; edit CFG.flags.patterns for forks.")
+    -- select first tab
+    pages[1].Visible = true
+    tabBtns[1].BackgroundColor3 = Theme.tabOn
+    tabBtns[1].TextColor3 = Theme.accent
+    -- dragging
+    local dragging, dragStart, startPos
+    local function beginDrag(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging = true
+            dragStart = input.Position
+            startPos = main.Position
+        end
+    end
+    bar.InputBegan:Connect(beginDrag)
+    title.InputBegan:Connect(beginDrag)
+    UIS.InputChanged:Connect(function(input)
+        if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+            local delta = input.Position - dragStart
+            main.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y
+            )
+        end
+    end)
+    UIS.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging = false
+        end
+    end)
+    -- right shift hides / shows the menu
+    UIS.InputBegan:Connect(function(input, processed)
+        if processed then return end
+        if input.KeyCode == Enum.KeyCode.RightShift then
+            gui.Enabled = not gui.Enabled
+        end
+    end)
+    return gui
+end
+local hubGui = buildMenu()
+print("[FW-HUB] loaded — Right Shift toggles the menu")
