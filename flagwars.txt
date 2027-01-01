@@ -6,15 +6,21 @@
     Works without the Drawing API (pure CoreGui frames).
     Silent mode needs hookmetamethod; camera mode works everywhere.
 ]]
+
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
 local LocalPlayer = Players.LocalPlayer
+
 local Camera = Workspace.CurrentCamera
 Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
     Camera = Workspace.CurrentCamera
 end)
+
+-- Stealth: keep the console clean (errors are swallowed, nothing printed)
+local DEBUG = false
+
 -- ============================================================
 -- Config (live-edited by the menu, also exposed as AimbotESPCfg)
 -- ============================================================
@@ -42,12 +48,17 @@ local CFG = {
         wallCheck = false,
         showFov = true,
     },
+    guard = {
+        kickGuard = true,
+    },
 }
 if type(getgenv) == "function" then
     getgenv().AimbotESPCfg = CFG
 end
+
 local ENEMY_COLOR = Color3.fromRGB(255, 80, 80)
 local ALLY_COLOR  = Color3.fromRGB(70, 220, 120)
+
 -- ============================================================
 -- Helpers
 -- ============================================================
@@ -58,6 +69,7 @@ local KEY_MAP = {
     LShift = Enum.KeyCode.LeftShift,
     F = Enum.KeyCode.F,
 }
+
 local function isBindDown(name)
     local bind = KEY_MAP[name]
     if not bind then return false end
@@ -66,11 +78,13 @@ local function isBindDown(name)
     end
     return UserInputService:IsKeyDown(bind)
 end
+
 local function aimingIsActive()
     if not CFG.aim.enabled then return false end
     if CFG.aim.alwaysOn then return true end
     return isBindDown(CFG.aim.key)
 end
+
 local function teamOf(p)
     if p.Team ~= nil then return p.Team end
     local a = p:GetAttribute("Team")
@@ -83,10 +97,12 @@ local function teamOf(p)
     end
     return nil
 end
+
 local function sameTeam(a, b)
     local ta, tb = teamOf(a), teamOf(b)
     return ta ~= nil and tb ~= nil and ta == tb
 end
+
 -- returns char, humanoid, root, head  (nil if dead / no character)
 local function aliveParts(p)
     local char = p.Character
@@ -98,6 +114,7 @@ local function aliveParts(p)
     local head = char:FindFirstChild("Head") or root
     return char, humanoid, root, head
 end
+
 local function getHudParent()
     if type(gethui) == "function" then
         local ok, hui = pcall(gethui)
@@ -109,13 +126,24 @@ local function getHudParent()
     if ok and cg then return cg end
     return LocalPlayer:WaitForChild("PlayerGui")
 end
+
 local HUD = getHudParent()
+
+local function protectGui(gui)
+    if type(syn) == "table" and type(syn.protect_gui) == "function" then
+        pcall(syn.protect_gui, gui)
+    elseif type(protect_gui) == "function" then
+        pcall(protect_gui, gui)
+    end
+end
+
 local function addCorner(obj, r)
     local c = Instance.new("UICorner")
     c.CornerRadius = UDim.new(0, r)
     c.Parent = obj
     return c
 end
+
 -- ============================================================
 -- ESP GUI (its own ScreenGui so hiding the menu keeps ESP visible)
 -- ============================================================
@@ -126,6 +154,8 @@ espGui.ResetOnSpawn = false
 espGui.DisplayOrder = 9998
 espGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 espGui.Parent = HUD
+protectGui(espGui)
+
 local menuGui = Instance.new("ScreenGui")
 menuGui.Name = "AimbotESP_Menu"
 menuGui.IgnoreGuiInset = true
@@ -133,6 +163,8 @@ menuGui.ResetOnSpawn = false
 menuGui.DisplayOrder = 9999
 menuGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 menuGui.Parent = HUD
+protectGui(menuGui)
+
 -- FOV circle (frame + UICorner + UIStroke, no Drawing needed)
 local fovCircle = Instance.new("Frame")
 fovCircle.Name = "FOVCircle"
@@ -154,6 +186,7 @@ do
     stroke.Parent = fovCircle
 end
 fovCircle.Parent = espGui
+
 -- ============================================================
 -- Menu (built directly, top-level)
 -- ============================================================
@@ -167,6 +200,7 @@ local Theme = {
     tabOff = Color3.fromRGB(40, 44, 54),
     text   = Color3.fromRGB(220, 224, 232),
 }
+
 local main = Instance.new("Frame")
 main.Name = "Main"
 main.Size = UDim2.new(0, 320, 0, 430)
@@ -175,6 +209,7 @@ main.BackgroundColor3 = Theme.bg
 main.BorderSizePixel = 0
 addCorner(main, 8)
 main.Parent = menuGui
+
 local titleBar = Instance.new("Frame")
 titleBar.Name = "TitleBar"
 titleBar.Size = UDim2.new(1, 0, 0, 36)
@@ -183,6 +218,7 @@ titleBar.BorderSizePixel = 0
 titleBar.Active = true
 addCorner(titleBar, 8)
 titleBar.Parent = main
+
 local titleLabel = Instance.new("TextLabel")
 titleLabel.BackgroundTransparency = 1
 titleLabel.Size = UDim2.new(1, -14, 1, 0)
@@ -193,6 +229,7 @@ titleLabel.TextColor3 = Theme.accent
 titleLabel.TextXAlignment = Enum.TextXAlignment.Left
 titleLabel.Text = "Aimbot + ESP"
 titleLabel.Parent = titleBar
+
 local hintLabel = Instance.new("TextLabel")
 hintLabel.BackgroundTransparency = 1
 hintLabel.Size = UDim2.new(0, 140, 1, 0)
@@ -203,6 +240,7 @@ hintLabel.TextColor3 = Color3.fromRGB(140, 146, 160)
 hintLabel.TextXAlignment = Enum.TextXAlignment.Right
 hintLabel.Text = "Right Shift"
 hintLabel.Parent = titleBar
+
 local tabBar = Instance.new("Frame")
 tabBar.Name = "TabBar"
 tabBar.Size = UDim2.new(1, 0, 0, 30)
@@ -210,12 +248,14 @@ tabBar.Position = UDim2.new(0, 0, 0, 36)
 tabBar.BackgroundColor3 = Theme.header
 tabBar.BorderSizePixel = 0
 tabBar.Parent = main
+
 local body = Instance.new("Frame")
 body.Name = "Body"
 body.Size = UDim2.new(1, 0, 1, -74)
 body.Position = UDim2.new(0, 0, 0, 66)
 body.BackgroundTransparency = 1
 body.Parent = main
+
 local rowOrder = 0
 local function makeRow(parent)
     local row = Instance.new("Frame")
@@ -228,6 +268,7 @@ local function makeRow(parent)
     row.Parent = parent
     return row
 end
+
 local function makeLabel(parent, text, sizeH)
     local row = makeRow(parent)
     row.Size = UDim2.new(1, -6, 0, sizeH or 30)
@@ -245,6 +286,7 @@ local function makeLabel(parent, text, sizeH)
     lbl.Parent = row
     return row
 end
+
 local function makeToggle(parent, text, tbl, key, onChanged)
     local row = makeRow(parent)
     local lbl = Instance.new("TextLabel")
@@ -257,6 +299,7 @@ local function makeToggle(parent, text, tbl, key, onChanged)
     lbl.TextXAlignment = Enum.TextXAlignment.Left
     lbl.Text = text
     lbl.Parent = row
+
     local sw = Instance.new("TextButton")
     sw.Size = UDim2.new(0, 46, 0, 20)
     sw.Position = UDim2.new(1, -54, 0.5, -10)
@@ -266,6 +309,7 @@ local function makeToggle(parent, text, tbl, key, onChanged)
     sw.BorderSizePixel = 0
     sw.Parent = row
     addCorner(sw, 10)
+
     local function draw()
         local on = tbl[key] and true or false
         sw.Text = on and "ON" or "OFF"
@@ -273,12 +317,14 @@ local function makeToggle(parent, text, tbl, key, onChanged)
         sw.TextColor3 = on and Color3.fromRGB(20, 24, 22) or Theme.text
     end
     draw()
+
     sw.MouseButton1Click:Connect(function()
         tbl[key] = not tbl[key]
         draw()
         if onChanged then onChanged(tbl[key]) end
     end)
 end
+
 local function makeChoice(parent, text, tbl, key, options, onChanged)
     local row = makeRow(parent)
     local lbl = Instance.new("TextLabel")
@@ -291,6 +337,7 @@ local function makeChoice(parent, text, tbl, key, options, onChanged)
     lbl.TextXAlignment = Enum.TextXAlignment.Left
     lbl.Text = text
     lbl.Parent = row
+
     local btn = Instance.new("TextButton")
     btn.Size = UDim2.new(0, 156, 0, 22)
     btn.Position = UDim2.new(1, -164, 0.5, -11)
@@ -302,6 +349,7 @@ local function makeChoice(parent, text, tbl, key, options, onChanged)
     btn.Text = tostring(tbl[key])
     btn.Parent = row
     addCorner(btn, 6)
+
     btn.MouseButton1Click:Connect(function()
         local cur = tbl[key]
         local idx = 1
@@ -317,6 +365,7 @@ local function makeChoice(parent, text, tbl, key, options, onChanged)
         if onChanged then onChanged(tbl[key]) end
     end)
 end
+
 local function makeSlider(parent, text, tbl, key, minV, maxV, step, fmt)
     local row = makeRow(parent)
     local lbl = Instance.new("TextLabel")
@@ -329,6 +378,7 @@ local function makeSlider(parent, text, tbl, key, minV, maxV, step, fmt)
     lbl.TextXAlignment = Enum.TextXAlignment.Left
     lbl.Text = text
     lbl.Parent = row
+
     local track = Instance.new("Frame")
     track.Size = UDim2.new(0, 84, 0, 8)
     track.Position = UDim2.new(1, -140, 0, 11)
@@ -337,12 +387,14 @@ local function makeSlider(parent, text, tbl, key, minV, maxV, step, fmt)
     track.Active = true
     track.Parent = row
     addCorner(track, 4)
+
     local fill = Instance.new("Frame")
     fill.Size = UDim2.new(0, 0, 1, 0)
     fill.BackgroundColor3 = Theme.accent
     fill.BorderSizePixel = 0
     fill.Parent = track
     addCorner(fill, 4)
+
     local val = Instance.new("TextLabel")
     val.BackgroundTransparency = 1
     val.Size = UDim2.new(0, 44, 0, 22)
@@ -352,12 +404,14 @@ local function makeSlider(parent, text, tbl, key, minV, maxV, step, fmt)
     val.TextColor3 = Theme.accent
     val.TextXAlignment = Enum.TextXAlignment.Right
     val.Parent = row
+
     local function refresh()
         local v = math.clamp(tbl[key], minV, maxV)
         local frac = (maxV > minV) and (v - minV) / (maxV - minV) or 0
         fill.Size = UDim2.new(frac, 0, 1, 0)
         val.Text = string.format(fmt or "%d", v)
     end
+
     local function setFromX(mx)
         local w = track.AbsoluteSize.X
         if w <= 0 then return end
@@ -368,6 +422,7 @@ local function makeSlider(parent, text, tbl, key, minV, maxV, step, fmt)
         tbl[key] = v
         refresh()
     end
+
     local dragging = false
     track.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
@@ -385,9 +440,12 @@ local function makeSlider(parent, text, tbl, key, minV, maxV, step, fmt)
             dragging = false
         end
     end)
+
     refresh()
 end
+
 local pages, tabBtns = {}, {}
+
 local function selectTab(i)
     for idx, p in ipairs(pages) do
         p.Visible = (idx == i)
@@ -397,6 +455,7 @@ local function selectTab(i)
         b.TextColor3 = (idx == i) and Color3.fromRGB(20, 24, 22) or Theme.text
     end
 end
+
 local function makeTab(i, text)
     local btn = Instance.new("TextButton")
     btn.Text = text
@@ -411,6 +470,7 @@ local function makeTab(i, text)
     btn.Parent = tabBar
     addCorner(btn, 6)
     tabBtns[i] = btn
+
     local page = Instance.new("ScrollingFrame")
     page.BackgroundTransparency = 1
     page.BorderSizePixel = 0
@@ -422,17 +482,21 @@ local function makeTab(i, text)
     page.ScrollBarImageColor3 = Theme.accent
     page.ZIndex = 2
     page.Parent = body
+
     local layout = Instance.new("UIListLayout")
     layout.Padding = UDim.new(0, 6)
     layout.SortOrder = Enum.SortOrder.LayoutOrder
     layout.Parent = page
+
     pages[i] = page
     page.Visible = false
+
     btn.MouseButton1Click:Connect(function()
         selectTab(i)
     end)
     return page
 end
+
 local espPage = makeTab(1, "ESP")
 makeToggle(espPage, "ESP enabled", CFG.esp, "enabled")
 makeToggle(espPage, "Chams (Highlight)", CFG.esp, "chams")
@@ -442,6 +506,7 @@ makeToggle(espPage, "Distance", CFG.esp, "distance")
 makeToggle(espPage, "Tracers", CFG.esp, "tracers")
 makeToggle(espPage, "Team check", CFG.esp, "teamCheck")
 makeSlider(espPage, "Max distance", CFG.esp, "maxDistance", 200, 5000, 100, "%d studs")
+
 local aimPage = makeTab(2, "AIM")
 makeToggle(aimPage, "Aimbot enabled", CFG.aim, "enabled")
 makeChoice(aimPage, "Mode", CFG.aim, "mode", { "Both", "Camera", "Silent" })
@@ -456,11 +521,19 @@ makeToggle(aimPage, "Wall check", CFG.aim, "wallCheck")
 makeToggle(aimPage, "Show FOV circle", CFG.aim, "showFov")
 makeLabel(aimPage, "Hold the aim key (default Right Mouse Button) or turn on Always on.", 34)
 makeLabel(aimPage, "Silent mode hooks mouse.Hit / mouse.Target / mouse.UnitRay; Camera mode turns the camera.", 50)
+
+local guardPage = makeTab(3, "GUARD")
+makeToggle(guardPage, "Kick guard", CFG.guard, "kickGuard")
+makeLabel(guardPage, "Kick guard blocks game scripts from calling LocalPlayer:Kick.", 34)
+makeLabel(guardPage, "GUIs live in gethui (fallback CoreGui) and use protect_gui when the executor supports it.", 50)
+makeLabel(guardPage, "Stealth is on: nothing is printed to the console and script errors are swallowed.", 34)
+
 selectTab(1)
--- dragging
+
+-- dragging (mouse and touch)
 local dragging, dragStart, startPos = false, nil, nil
 local function beginDrag(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
         dragging = true
         dragStart = input.Position
         startPos = main.Position
@@ -469,7 +542,7 @@ end
 titleBar.InputBegan:Connect(beginDrag)
 titleLabel.InputBegan:Connect(beginDrag)
 UserInputService.InputChanged:Connect(function(input)
-    if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
         local d = input.Position - dragStart
         main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
     end
@@ -479,21 +552,102 @@ UserInputService.InputEnded:Connect(function(input)
         dragging = false
     end
 end)
+
+-- ============================================================
+-- Mobile toggle button: small floating "MENU" circle
+-- tap = show/hide the menu, drag = move the button
+-- ============================================================
+local uiGui = Instance.new("ScreenGui")
+uiGui.Name = "AimbotESP_Toggle"
+uiGui.IgnoreGuiInset = true
+uiGui.ResetOnSpawn = false
+uiGui.DisplayOrder = 10000
+uiGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+uiGui.Parent = HUD
+protectGui(uiGui)
+
+local toggleBtn = Instance.new("TextButton")
+toggleBtn.Name = "MenuToggle"
+toggleBtn.Size = UDim2.fromOffset(48, 48)
+toggleBtn.Position = UDim2.fromOffset(12, 64)
+toggleBtn.Text = "MENU"
+toggleBtn.Font = Enum.Font.SourceSansBold
+toggleBtn.TextSize = 11
+toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+toggleBtn.BackgroundColor3 = Color3.fromRGB(24, 28, 34)
+toggleBtn.BackgroundTransparency = 0.15
+toggleBtn.AutoButtonColor = false
+toggleBtn.BorderSizePixel = 0
+toggleBtn.Active = true
+toggleBtn.ZIndex = 10
+toggleBtn.Parent = uiGui
+do
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0.5, 0)
+    c.Parent = toggleBtn
+    local s = Instance.new("UIStroke")
+    s.Thickness = 1.5
+    s.Color = Color3.fromRGB(61, 220, 132)
+    s.Transparency = 0.25
+    s.Parent = toggleBtn
+end
+
+local function setMenuOpen(open)
+    menuGui.Enabled = open
+    toggleBtn.BackgroundColor3 = open and Color3.fromRGB(61, 220, 132) or Color3.fromRGB(24, 28, 34)
+    toggleBtn.TextColor3 = open and Color3.fromRGB(20, 24, 22) or Color3.fromRGB(255, 255, 255)
+end
+setMenuOpen(true)
+
+local btnDown, btnMoved, btnP0, btnStartPos = false, false, nil, nil
+local lastToggleAt = 0
+toggleBtn.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        btnDown = true
+        btnMoved = false
+        btnP0 = input.Position
+        btnStartPos = toggleBtn.Position
+    end
+end)
+UserInputService.InputChanged:Connect(function(input)
+    if btnDown and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local d = input.Position - btnP0
+        if math.abs(d.X) > 6 or math.abs(d.Y) > 6 then
+            btnMoved = true
+        end
+        if btnMoved then
+            toggleBtn.Position = UDim2.new(btnStartPos.X.Scale, btnStartPos.X.Offset + d.X, btnStartPos.Y.Scale, btnStartPos.Y.Offset + d.Y)
+        end
+    end
+end)
+UserInputService.InputEnded:Connect(function(input)
+    if btnDown and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+        btnDown = false
+        if not btnMoved and (os.clock() - lastToggleAt) > 0.2 then
+            lastToggleAt = os.clock()
+            setMenuOpen(not menuGui.Enabled)
+        end
+    end
+end)
+
 -- Right Shift toggles the menu (ESP stays on its own ScreenGui)
 UserInputService.InputBegan:Connect(function(input)
     if input.KeyCode == Enum.KeyCode.RightShift then
-        menuGui.Enabled = not menuGui.Enabled
+        setMenuOpen(not menuGui.Enabled)
     end
 end)
+
 -- ============================================================
 -- ESP objects
 -- ============================================================
 local espObjs = {}
 local chamObjs = {}
+
 local function ensureESP(p)
     local e = espObjs[p]
     if e then return e end
     e = {}
+
     local function newFrame(name, z)
         local f = Instance.new("Frame")
         f.Name = name
@@ -517,17 +671,21 @@ local function ensureESP(p)
         l.Parent = espGui
         return l
     end
+
     e.tracer = newFrame("Tracer", 1)
     e.tracer.AnchorPoint = Vector2.new(0.5, 0.5)
     e.tracer.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
     e.tracer.BackgroundTransparency = 0.45
     e.tracer.Size = UDim2.fromOffset(0, 1)
+
     e.hpBg = newFrame("HpBg", 2)
     e.hpBg.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
     e.hpBg.BackgroundTransparency = 0.45
+
     e.hpFill = newFrame("HpFill", 3)
     e.hpFill.AnchorPoint = Vector2.new(0, 1)
     e.hpFill.BackgroundColor3 = Color3.fromRGB(70, 220, 120)
+
     e.box = newFrame("Box", 2)
     e.box.BackgroundTransparency = 1
     local stroke = Instance.new("UIStroke")
@@ -535,16 +693,20 @@ local function ensureESP(p)
     stroke.Color = ENEMY_COLOR
     stroke.Parent = e.box
     e.stroke = stroke
+
     e.name = newLabel("Name", 4)
     e.name.AnchorPoint = Vector2.new(0.5, 1)
     e.name.Size = UDim2.fromOffset(220, 16)
+
     e.dist = newLabel("Dist", 4)
     e.dist.AnchorPoint = Vector2.new(0.5, 0)
     e.dist.Size = UDim2.fromOffset(140, 14)
     e.dist.TextSize = 11
+
     espObjs[p] = e
     return e
 end
+
 local function hideESP(e)
     e.box.Visible = false
     e.tracer.Visible = false
@@ -553,6 +715,7 @@ local function hideESP(e)
     e.name.Visible = false
     e.dist.Visible = false
 end
+
 local function updateCham(p, char, col)
     local c = chamObjs[p]
     if not char or not CFG.esp.enabled or not CFG.esp.chams then
@@ -582,22 +745,26 @@ local function updateCham(p, char, col)
     end
     c.hl.Enabled = true
 end
+
 local function updateESP(cam)
     local cfgesp = CFG.esp
     local lpChar = LocalPlayer.Character
     local lpRoot = lpChar and lpChar:FindFirstChild("HumanoidRootPart")
     local lpPos = lpRoot and lpRoot.Position
     local vw = cam and cam.ViewportSize or Vector2.new(1920, 1080)
+
     for _, p in ipairs(Players:GetPlayers()) do
         if p ~= LocalPlayer then
             local e = ensureESP(p)
             local ally = cfgesp.teamCheck and sameTeam(LocalPlayer, p)
             local col = ally and ALLY_COLOR or ENEMY_COLOR
             local char, humanoid, root, head = aliveParts(p)
+
             local shown = false
             if cfgesp.enabled and char and cam then
                 local dist = lpPos and (root.Position - lpPos).Magnitude
                     or (root.Position - cam.CFrame.Position).Magnitude
+
                 if dist <= cfgesp.maxDistance then
                     local topW = head.Position + Vector3.new(0, 0.5, 0)
                     local botW = root.Position - Vector3.new(0, 3, 0)
@@ -612,10 +779,12 @@ local function updateESP(cam)
                             local y = topS.Y
                             local cx = topS.X
                             local bx = cx - w / 2
+
                             e.box.Visible = true
                             e.box.Position = UDim2.fromOffset(bx, y)
                             e.box.Size = UDim2.fromOffset(w, h)
                             e.stroke.Color = col
+
                             if cfgesp.health then
                                 local frac = math.clamp(humanoid.Health / math.max(humanoid.MaxHealth, 1), 0, 1)
                                 e.hpBg.Visible = true
@@ -633,6 +802,7 @@ local function updateESP(cam)
                                 e.hpBg.Visible = false
                                 e.hpFill.Visible = false
                             end
+
                             if cfgesp.names then
                                 e.name.Visible = true
                                 e.name.Text = p.DisplayName
@@ -641,6 +811,7 @@ local function updateESP(cam)
                             else
                                 e.name.Visible = false
                             end
+
                             if cfgesp.distance then
                                 e.dist.Visible = true
                                 e.dist.Text = string.format("%d studs", math.floor(dist))
@@ -649,6 +820,7 @@ local function updateESP(cam)
                             else
                                 e.dist.Visible = false
                             end
+
                             if cfgesp.tracers then
                                 local sx = vw.X / 2
                                 local sy = vw.Y
@@ -669,6 +841,7 @@ local function updateESP(cam)
                     end
                 end
             end
+
             if not shown then
                 hideESP(e)
             end
@@ -676,6 +849,7 @@ local function updateESP(cam)
         end
     end
 end
+
 Players.PlayerRemoving:Connect(function(p)
     local e = espObjs[p]
     if e then
@@ -692,6 +866,7 @@ Players.PlayerRemoving:Connect(function(p)
     end
     chamObjs[p] = nil
 end)
+
 -- ============================================================
 -- Aimbot
 -- ============================================================
@@ -702,15 +877,18 @@ local aimState = {
     hitCf = nil,
     unitRay = nil,
 }
+
 local function pickTarget(cam)
     local lpChar = LocalPlayer.Character
     local lpRoot = lpChar and lpChar:FindFirstChild("HumanoidRootPart")
     if not lpRoot then return nil end
     if not cam then return nil end
+
     local vw = cam.ViewportSize
     local cx, cy = vw.X / 2, vw.Y / 2
     local fov = CFG.aim.fov
     local bestPart, bestPos, bestDist = nil, nil, math.huge
+
     for _, p in ipairs(Players:GetPlayers()) do
         if p ~= LocalPlayer then
             local skip = CFG.aim.teamCheck and sameTeam(LocalPlayer, p)
@@ -722,11 +900,13 @@ local function pickTarget(cam)
                     if head == root then
                         aimPos = root.Position + Vector3.new(0, 1.5, 0)
                     end
+
                     if CFG.aim.prediction and CFG.aim.bulletSpeed > 0 then
                         local vel = root.AssemblyLinearVelocity
                         local travel = (aimPos - cam.CFrame.Position).Magnitude / CFG.aim.bulletSpeed
                         aimPos = aimPos + vel * travel
                     end
+
                     local sp = cam:WorldToViewportPoint(aimPos)
                     if sp.Z > 0 then
                         local dx = sp.X - cx
@@ -754,8 +934,10 @@ local function pickTarget(cam)
             end
         end
     end
+
     return bestPart, bestPos
 end
+
 local function installHooks()
     if type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" then
         return
@@ -778,17 +960,20 @@ local function installHooks()
             return oldIndex(self, key)
         end)
     end)
-    if not ok then
+    if not ok and DEBUG then
         warn("[AimbotESP] silent aim hook failed: " .. tostring(err))
     end
 end
+
 installHooks()
+
 -- ============================================================
 -- Main loop: camera aim, silent aim, ESP
 -- ============================================================
 local function update(dt)
     local cam = Workspace.CurrentCamera
     if not cam then return end
+
     -- FOV circle
     if CFG.aim.enabled and CFG.aim.showFov then
         fovCircle.Visible = true
@@ -796,6 +981,7 @@ local function update(dt)
     else
         fovCircle.Visible = false
     end
+
     -- Aimbot
     if aimingIsActive() then
         local part, pos = pickTarget(cam)
@@ -844,13 +1030,36 @@ local function update(dt)
         aimState.hitCf = nil
         aimState.unitRay = nil
     end
+
     -- ESP
     updateESP(cam)
 end
+
+local function safeUpdate(dt)
+    pcall(update, dt)
+end
+
 local bound = pcall(function()
-    RunService:BindToRenderStep("AimbotESP_Update", Enum.RenderPriority.Camera.Value + 2, update)
+    RunService:BindToRenderStep("AimbotESP_Update", Enum.RenderPriority.Camera.Value + 2, safeUpdate)
 end)
 if not bound then
-    RunService.RenderStepped:Connect(update)
+    RunService.RenderStepped:Connect(safeUpdate)
 end
-print("[AimbotESP] loaded — Right Shift toggles the menu, hold RMB (or Always on) to aim")
+
+-- Anti-ban: block game scripts from kicking the local player (Kick guard).
+pcall(function()
+    local oldNamecall
+    oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+        local method = type(getnamecallmethod) == "function" and getnamecallmethod() or nil
+        if method == "Kick" and self == LocalPlayer and CFG.guard.kickGuard then
+            if type(checkcaller) ~= "function" or not checkcaller() then
+                return
+            end
+        end
+        return oldNamecall(self, ...)
+    end)
+end)
+
+if DEBUG then
+    print("[AimbotESP] loaded — tap MENU or Right Shift, hold RMB (or Always on) to aim")
+end
